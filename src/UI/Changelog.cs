@@ -28,6 +28,13 @@ public static class Changelog
 {
     public static readonly Release[] Releases =
     [
+        new("0.3.1", "Borders behind plugin overlays",
+        [
+            new(NoteKind.Fixed, "With Hide behind game UI on, panels that other plugins place on screen (such as DailyDuty's "
+                                + "todo list and timers) no longer hide the border across a large area between them: the border "
+                                + "now only stays behind each panel."),
+            new(NoteKind.Improved, "Thanks to the player who reported it on GitHub!"),
+        ]),
         new("0.3.0", "Borders stay behind the UI and your character",
         [
             new(NoteKind.Added, "Borders no longer draw over the game's windows: hotbars, chat, the party list and the rest now sit "

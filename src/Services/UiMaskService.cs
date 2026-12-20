@@ -147,27 +147,49 @@ public sealed unsafe class UiMaskService
             // The alliance lists stay loaded and "shown" with empty frames outside alliances.
             if (!inAlliance && name.StartsWith("_AllianceList", StringComparison.Ordinal)) continue;
 
+            // KamiToolKit overlays (KTK_Overlay_*) are screen-wide layers that plugins hang unrelated
+            // widgets on, such as DailyDuty's todo list. Measured as one window they'd become a box
+            // spanning every widget, so each widget on the layer is its own window instead.
+            if (name.StartsWith("KTK_Overlay_", StringComparison.Ordinal))
+            {
+                for (var child = root->ChildNode; child != null; child = child->PrevSiblingNode)
+                {
+                    var part = Empty;
+                    AddSubtree(child, ref part, 0);
+                    AddWindow(part, name, origin, size);
+                }
+                continue;
+            }
+
             // The window's root is often far larger than what it draws (and stays "visible" while the
             // HUD fades it out), so measure only the nodes that actually put pixels on screen.
-            var bounds = new Vector4(float.MaxValue, float.MaxValue, float.MinValue, float.MinValue);
+            var bounds = Empty;
             AddContent(ref unit->UldManager, ref bounds, 0);
-            if (bounds.X >= bounds.Z || bounds.Y >= bounds.W) continue;
-
-            var w = bounds.Z - bounds.X;
-            var h = bounds.W - bounds.Y;
-            if (w < 2f || h < 2f) continue;
-            // Screen-sized layers (cutscene frames, overlays) aren't windows.
-            if (w >= size.X * 0.9f && h >= size.Y * 0.9f) continue;
-
-            var minX = Math.Clamp(origin.X + bounds.X, origin.X, origin.X + size.X);
-            var minY = Math.Clamp(origin.Y + bounds.Y, origin.Y, origin.Y + size.Y);
-            var maxX = Math.Clamp(origin.X + bounds.Z, origin.X, origin.X + size.X);
-            var maxY = Math.Clamp(origin.Y + bounds.W, origin.Y, origin.Y + size.Y);
-            if (maxX - minX < 1f || maxY - minY < 1f) continue;
-
-            windows.Add(new Vector4(MathF.Floor(minX), MathF.Floor(minY), MathF.Ceiling(maxX), MathF.Ceiling(maxY)));
-            names.Add(name);
+            AddWindow(bounds, name, origin, size);
         }
+    }
+
+    private static readonly Vector4 Empty = new(float.MaxValue, float.MaxValue, float.MinValue, float.MinValue);
+
+    /// <summary>Records <paramref name="bounds"/> (addon space) as a window, unless it's empty, tiny or screen-sized.</summary>
+    private void AddWindow(Vector4 bounds, string name, Vector2 origin, Vector2 size)
+    {
+        if (bounds.X >= bounds.Z || bounds.Y >= bounds.W) return;
+
+        var w = bounds.Z - bounds.X;
+        var h = bounds.W - bounds.Y;
+        if (w < 2f || h < 2f) return;
+        // Screen-sized layers (cutscene frames, overlays) aren't windows.
+        if (w >= size.X * 0.9f && h >= size.Y * 0.9f) return;
+
+        var minX = Math.Clamp(origin.X + bounds.X, origin.X, origin.X + size.X);
+        var minY = Math.Clamp(origin.Y + bounds.Y, origin.Y, origin.Y + size.Y);
+        var maxX = Math.Clamp(origin.X + bounds.Z, origin.X, origin.X + size.X);
+        var maxY = Math.Clamp(origin.Y + bounds.W, origin.Y, origin.Y + size.Y);
+        if (maxX - minX < 1f || maxY - minY < 1f) return;
+
+        windows.Add(new Vector4(MathF.Floor(minX), MathF.Floor(minY), MathF.Ceiling(maxX), MathF.Ceiling(maxY)));
+        names.Add(name);
     }
 
     /// <summary>Grows <paramref name="bounds"/> by every visible image, text or frame node, components included.</summary>
@@ -176,31 +198,47 @@ public sealed unsafe class UiMaskService
         if (uld.NodeList == null || depth > 6) return;
 
         for (var i = 0; i < uld.NodeListCount; i++)
+            AddNode(uld.NodeList[i], ref bounds, depth);
+    }
+
+    /// <summary>Like <see cref="AddContent"/>, but for one node and everything under it in the node tree.</summary>
+    private static void AddSubtree(AtkResNode* node, ref Vector4 bounds, int depth)
+    {
+        if (node == null || depth > 32 || !node->IsVisible()) return;
+
+        // Tree depth isn't component depth: a component here starts its own count.
+        AddNode(node, ref bounds, 0);
+        // A component's own nodes were covered through its UldManager.
+        if ((ushort)node->Type >= 1000) return;
+        for (var child = node->ChildNode; child != null; child = child->PrevSiblingNode)
+            AddSubtree(child, ref bounds, depth + 1);
+    }
+
+    /// <summary>Grows <paramref name="bounds"/> by one node if it draws, or by a component's content.</summary>
+    private static void AddNode(AtkResNode* node, ref Vector4 bounds, int depth)
+    {
+        if (node == null || !node->IsVisible()) return;
+
+        if ((ushort)node->Type >= 1000)
         {
-            var node = uld.NodeList[i];
-            if (node == null || !node->IsVisible()) continue;
-
-            if ((ushort)node->Type >= 1000)
-            {
-                var component = ((AtkComponentNode*)node)->Component;
-                if (component != null && Shown(node, out _))
-                    AddContent(ref component->UldManager, ref bounds, depth + 1);
-                continue;
-            }
-
-            if (node->Type is not (NodeType.Image or NodeType.NineGrid or NodeType.Text or NodeType.Counter)) continue;
-            if (node->Type == NodeType.Text && ((AtkTextNode*)node)->NodeText.Length == 0) continue;
-            if (!Shown(node, out var scale)) continue;
-
-            var w = node->Width * scale.X;
-            var h = node->Height * scale.Y;
-            if (w < 1f || h < 1f) continue;
-
-            bounds.X = Math.Min(bounds.X, node->ScreenX);
-            bounds.Y = Math.Min(bounds.Y, node->ScreenY);
-            bounds.Z = Math.Max(bounds.Z, node->ScreenX + w);
-            bounds.W = Math.Max(bounds.W, node->ScreenY + h);
+            var component = ((AtkComponentNode*)node)->Component;
+            if (component != null && Shown(node, out _))
+                AddContent(ref component->UldManager, ref bounds, depth + 1);
+            return;
         }
+
+        if (node->Type is not (NodeType.Image or NodeType.NineGrid or NodeType.Text or NodeType.Counter)) return;
+        if (node->Type == NodeType.Text && ((AtkTextNode*)node)->NodeText.Length == 0) return;
+        if (!Shown(node, out var scale)) return;
+
+        var w = node->Width * scale.X;
+        var h = node->Height * scale.Y;
+        if (w < 1f || h < 1f) return;
+
+        bounds.X = Math.Min(bounds.X, node->ScreenX);
+        bounds.Y = Math.Min(bounds.Y, node->ScreenY);
+        bounds.Z = Math.Max(bounds.Z, node->ScreenX + w);
+        bounds.W = Math.Max(bounds.W, node->ScreenY + h);
     }
 
     /// <summary>
